@@ -260,6 +260,16 @@ every operation (the result of each alloc includes its modifier, stride, size,
 memory type and usage). On Android the property `debug.nvgralloc.trace=1` does
 the same, because the allocator service is started by init.
 
+Allocation failures also emit rate-limited `memory diagnostics` snapshots
+(on failure counts 1, 2, 4, 8, ... per allocation kind). Kinds 0, 1 and 2
+are export, imported image and CPU staging allocations respectively.
+The snapshots include allocation/free counts, live Vulkan memory handles
+and the device's allocation-count limit, cumulative exported bytes and
+heap usage/budget if the ICD supports VK_EXT_memory_budget. Exported
+dma-bufs can outlive Vulkan handles; cumulative export volume is not
+live VRAM usage. These diagnostics do not change allocation or fallback
+policy.
+
 ## 32-bit build (mapper only)
 
 The image's 32-bit processes (mediaserver and its software codecs, 32-bit

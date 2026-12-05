@@ -225,6 +225,8 @@ struct nvg_vk {
 	VkPhysicalDevice pd;
 	VkDevice device;
 	VkPhysicalDeviceMemoryProperties memprops;
+	uint32_t max_allocations;
+	PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2;
 	char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 
 	PFN_vkDestroyInstance DestroyInstance;
@@ -274,6 +276,74 @@ static struct nvg_vk g_vk;
 static pthread_mutex_t g_vk_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_vk_state; /* 0 = not tried, 1 = ready, -1 = failed (sticky) */
 static char g_vk_error[1024];
+
+/* These counters track VkDeviceMemory handles owned by this wrapper, not
+ * exported dma-buf lifetimes: an external fd can keep storage alive after
+ * vkFreeMemory. Keep cumulative export volume separate from live handles. */
+enum nvg_mem_kind { NVG_EXPORT_MEM, NVG_IMPORT_MEM, NVG_STAGING_MEM, NVG_MEM_KINDS };
+struct nvg_mem_stats {
+	uint64_t allocated, freed, failed, bytes;
+};
+static pthread_mutex_t g_mem_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct nvg_mem_stats g_mem_stats[NVG_MEM_KINDS];
+static uint64_t g_exported_count, g_exported_bytes;
+
+static VkResult nvg_allocate_memory(struct nvg_vk *vk, const VkMemoryAllocateInfo *info,
+				    VkDeviceMemory *mem, enum nvg_mem_kind kind)
+{
+	VkResult r = vk->AllocateMemory(vk->device, info, NULL, mem);
+	pthread_mutex_lock(&g_mem_stats_lock);
+	struct nvg_mem_stats *s = &g_mem_stats[kind];
+	if (r == VK_SUCCESS) {
+		s->allocated++;
+		s->bytes += info->allocationSize;
+	} else {
+		s->failed++;
+		/* Rate-limit supplementary diagnostics on a persistent failure. */
+		if ((s->failed & (s->failed - 1)) == 0) {
+			uint64_t live = 0;
+			for (unsigned i = 0; i < NVG_MEM_KINDS; i++)
+				live += g_mem_stats[i].allocated - g_mem_stats[i].freed;
+			LOGE("memory diagnostics: kind=%u failure=%" PRIu64 " requested=%" PRIu64
+			     " type=%u result=%s live_vk_handles=%" PRIu64 " limit=%u"
+			     " exports_total=%" PRIu64 " exported_bytes_total=%" PRIu64,
+			     (unsigned)kind, s->failed, (uint64_t)info->allocationSize,
+			     info->memoryTypeIndex, vk_result_str(r), live, vk->max_allocations,
+			     g_exported_count, g_exported_bytes);
+			for (unsigned i = 0; i < NVG_MEM_KINDS; i++) {
+				const struct nvg_mem_stats *k = &g_mem_stats[i];
+				LOGE("memory diagnostics: kind=%u alloc=%" PRIu64 " free=%" PRIu64
+				     " failed=%" PRIu64 " allocated_bytes_total=%" PRIu64,
+				     i, k->allocated, k->freed, k->failed, k->bytes);
+			}
+			if (vk->GetPhysicalDeviceMemoryProperties2) {
+				VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+					.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+				};
+				VkPhysicalDeviceMemoryProperties2 props = {
+					.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+					.pNext = &budget,
+				};
+				vk->GetPhysicalDeviceMemoryProperties2(vk->pd, &props);
+				for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; i++)
+					LOGE("memory diagnostics: heap=%u usage=%" PRIu64
+					     " budget=%" PRIu64 " size=%" PRIu64,
+					     i, (uint64_t)budget.heapUsage[i], (uint64_t)budget.heapBudget[i],
+					     (uint64_t)props.memoryProperties.memoryHeaps[i].size);
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_mem_stats_lock);
+	return r;
+}
+
+static void nvg_free_memory(struct nvg_vk *vk, VkDeviceMemory mem, enum nvg_mem_kind kind)
+{
+	vk->FreeMemory(vk->device, mem, NULL);
+	pthread_mutex_lock(&g_mem_stats_lock);
+	g_mem_stats[kind].freed++;
+	pthread_mutex_unlock(&g_mem_stats_lock);
+}
 
 /* exactly these, nothing else (VK_KHR_format_feature_flags2 is only queried,
  * through a physical-device query, which needs support but no enabling).
@@ -478,6 +548,10 @@ static int vk_init_locked(dev_t rdev)
 		}
 	}
 	vk->pd = pick->pd;
+	vk->max_allocations = pick->props.limits.maxMemoryAllocationCount;
+	if (has_ext(pick->exts, pick->ext_count, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+		vk->GetPhysicalDeviceMemoryProperties2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)
+		    vk->gipa(vk->instance, "vkGetPhysicalDeviceMemoryProperties2");
 	snprintf(vk->name, sizeof(vk->name), "%s", pick->props.deviceName);
 
 	for (size_t i = 0; i < ARRAY_SIZE(nvg_device_exts); i++) {
@@ -1025,7 +1099,7 @@ static int nvg_alloc_impl(struct alloc_args *args, uint32_t alloc_flags)
 		.allocationSize = reqs.size,
 		.memoryTypeIndex = type,
 	};
-	r = vk->AllocateMemory(vk->device, &mai, NULL, &mem);
+	r = nvg_allocate_memory(vk, &mai, &mem, NVG_EXPORT_MEM);
 	if (r != VK_SUCCESS) {
 		mem = VK_NULL_HANDLE;
 		LOGE("alloc %ux%u %s %s: vkAllocateMemory(%" PRIu64 " bytes, type %u): %s (%d), "
@@ -1087,6 +1161,10 @@ static int nvg_alloc_impl(struct alloc_args *args, uint32_t alloc_flags)
 			fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 	}
 
+	pthread_mutex_lock(&g_mem_stats_lock);
+	g_exported_count++;
+	g_exported_bytes += reqs.size;
+	pthread_mutex_unlock(&g_mem_stats_lock);
 	args->out_fd = fd;
 	args->out_stride = (uint32_t)layout.rowPitch;
 	args->out_modifier = chosen.drmFormatModifier;
@@ -1125,7 +1203,7 @@ out:
 	if (image != VK_NULL_HANDLE)
 		vk->DestroyImage(vk->device, image, NULL);
 	if (mem != VK_NULL_HANDLE)
-		vk->FreeMemory(vk->device, mem, NULL);
+		nvg_free_memory(vk, mem, NVG_EXPORT_MEM);
 	return ret;
 }
 
@@ -1308,11 +1386,11 @@ static void tiled_release_locked(struct nvg_bo *bo)
 	if (bo->stg != VK_NULL_HANDLE)
 		vk->DestroyBuffer(vk->device, bo->stg, NULL);
 	if (bo->stg_mem != VK_NULL_HANDLE)
-		vk->FreeMemory(vk->device, bo->stg_mem, NULL); /* also unmaps it */
+		nvg_free_memory(vk, bo->stg_mem, NVG_STAGING_MEM); /* also unmaps it */
 	if (bo->img != VK_NULL_HANDLE)
 		vk->DestroyImage(vk->device, bo->img, NULL);
 	if (bo->img_mem != VK_NULL_HANDLE)
-		vk->FreeMemory(vk->device, bo->img_mem, NULL); /* drops the import's dma-buf ref */
+		nvg_free_memory(vk, bo->img_mem, NVG_IMPORT_MEM); /* drops the import's dma-buf ref */
 	bo->stg = VK_NULL_HANDLE;
 	bo->stg_mem = VK_NULL_HANDLE;
 	bo->stg_ptr = NULL;
@@ -1402,7 +1480,7 @@ static bool tiled_setup_locked(struct nvg_vk *vk, struct nvg_bo *bo, const struc
 			.allocationSize = req.size,
 			.memoryTypeIndex = type,
 		};
-		r = vk->AllocateMemory(vk->device, &mai, NULL, &bo->img_mem);
+		r = nvg_allocate_memory(vk, &mai, &bo->img_mem, NVG_IMPORT_MEM);
 	}
 	if (r != VK_SUCCESS) {
 		bo->img_mem = VK_NULL_HANDLE;
@@ -1465,7 +1543,7 @@ static bool tiled_setup_locked(struct nvg_vk *vk, struct nvg_bo *bo, const struc
 			.allocationSize = breq.size,
 			.memoryTypeIndex = type,
 		};
-		r = vk->AllocateMemory(vk->device, &mai, NULL, &bo->stg_mem);
+		r = nvg_allocate_memory(vk, &mai, &bo->stg_mem, NVG_STAGING_MEM);
 	}
 	if (r != VK_SUCCESS) {
 		bo->stg_mem = VK_NULL_HANDLE;
